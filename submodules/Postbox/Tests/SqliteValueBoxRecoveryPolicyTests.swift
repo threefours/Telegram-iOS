@@ -333,6 +333,69 @@ final class SqliteValueBoxRecoveryPolicyTests: XCTestCase {
         XCTAssertEqual(self.readRow(encrypted, key: 5), [5, 5])
     }
 
+    private func makeLegacyWalFixture(at basePath: String, orphanedPage: Bool = false) throws {
+        let source = basePath + "/source"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        let database = try SqliteValueBox.openCipherConnection(path: source + "/db_sqlite", readOnly: false, hexKey: nil).get()
+        defer { XCTAssertTrue(SqliteValueBox.closeConnection(database)) }
+        XCTAssertTrue(database.execute("PRAGMA journal_mode=WAL"))
+        XCTAssertTrue(database.execute("PRAGMA wal_autocheckpoint=0"))
+        XCTAssertTrue(database.execute("CREATE TABLE fixture (value INTEGER)"))
+        XCTAssertTrue(database.execute("INSERT INTO fixture VALUES (42)"))
+        if orphanedPage {
+            XCTAssertTrue(database.execute("CREATE TABLE orphan (value INTEGER)"))
+            XCTAssertTrue(database.execute("PRAGMA writable_schema=ON"))
+            XCTAssertTrue(database.execute("DELETE FROM sqlite_schema WHERE name='orphan'"))
+        }
+        for suffix in ["", "-wal"] {
+            try FileManager.default.copyItem(atPath: source + "/db_sqlite" + suffix, toPath: basePath + "/db_sqlite" + suffix)
+        }
+        XCTAssertGreaterThan(SqliteValueBox.fileLength(basePath + "/db_sqlite-wal") ?? 0, 32)
+    }
+
+    func testSessionMigrationFromLegacyWal() throws {
+        let key = self.makeEncryptionParameters(seed: 7)
+        let target = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: true, key: key.key, salt: key.salt, sessionStorage: true)
+        let hexKey = SqliteValueBox.cipherHexKey(key: key.key, salt: key.salt)
+
+        for path in ["accounts-metadata/guard_db", "accounts-metadata/db", "account-1/postbox/db"] {
+            let basePath = self.basePath + "/" + path
+            try self.makeLegacyWalFixture(at: basePath)
+            let databasePath = basePath + "/db_sqlite"
+            let keyedProbe = try SqliteValueBox.openCipherConnection(path: databasePath, readOnly: true, hexKey: hexKey).get()
+            XCTAssertTrue([SQLITE_NOTADB, SQLITE_CORRUPT].contains(SqliteValueBox.probeSchemaCode(keyedProbe) & 0xff), path)
+            XCTAssertTrue(SqliteValueBox.closeConnection(keyedProbe))
+
+            XCTAssertTrue(SqliteValueBox.migrateSessionDatabase(basePath: basePath, target: target, legacy: nil), path)
+            let plaintext = try SqliteValueBox.openCipherConnection(path: databasePath, readOnly: true, hexKey: nil).get()
+            XCTAssertNotEqual(SqliteValueBox.probeSchemaCode(plaintext), SQLITE_OK, path)
+            XCTAssertTrue(SqliteValueBox.closeConnection(plaintext))
+            let encrypted = try SqliteValueBox.openCipherConnection(path: databasePath, readOnly: true, hexKey: hexKey).get()
+            defer { XCTAssertTrue(SqliteValueBox.closeConnection(encrypted)) }
+            var statement: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(encrypted.handle, "SELECT value FROM fixture", -1, &statement, nil), SQLITE_OK, path)
+            defer { sqlite3_finalize(statement) }
+            XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW, path)
+            XCTAssertEqual(sqlite3_column_int(statement, 0), 42, path)
+        }
+    }
+
+    func testSessionMigrationRejectsLegacyWalThatFailsQuickCheck() throws {
+        try self.makeLegacyWalFixture(at: self.basePath, orphanedPage: true)
+        let key = self.makeEncryptionParameters(seed: 7)
+        let target = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: true, key: key.key, salt: key.salt, sessionStorage: true)
+        let original = try Data(contentsOf: URL(fileURLWithPath: self.databasePath))
+        let wal = URL(fileURLWithPath: self.databasePath + "-wal")
+        let originalWal = try Data(contentsOf: wal)
+        let plaintext = try SqliteValueBox.openCipherConnection(path: self.databasePath, readOnly: true, hexKey: nil).get()
+        XCTAssertEqual(SqliteValueBox.probeSchemaCode(plaintext), SQLITE_OK)
+        XCTAssertTrue(SqliteValueBox.closeConnection(plaintext))
+
+        XCTAssertFalse(SqliteValueBox.migrateSessionDatabase(basePath: self.basePath, target: target, legacy: nil))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: self.databasePath)), original)
+        XCTAssertEqual(try Data(contentsOf: wal), originalWal)
+    }
+
     func testProtectedOpenReturnsUnavailableWhileWriterIsBusyAndReopensOnRetry() throws {
         let material = self.makeEncryptionParameters(seed: 9)
         let parameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: true, key: material.key, salt: material.salt, sessionStorage: true)

@@ -562,17 +562,21 @@ extension SqliteValueBox {
                 return false
             }
             let code = self.probeSchemaCode(connection)
+            let verified = code == SQLITE_OK && (candidate != nil || self.firstRow(connection, "PRAGMA quick_check(1)") == ["ok"])
             guard self.closeConnection(connection) else {
                 return false
             }
             if code == SQLITE_OK {
+                guard verified else {
+                    return false
+                }
                 if candidate == current {
                     self.removeStaleReencryptionDirectory(databasePath: path)
                     return true
                 }
                 return self.reencryptDatabaseFile(databasePath: path, sourceHexKey: candidate, target: target) == .reencrypted
             }
-            guard self.isKeyMismatchCode(code) else {
+            guard self.isKeyMismatchCode(code) || (candidate == current && code & 0xff == SQLITE_CORRUPT) else {
                 return false
             }
         }
