@@ -374,10 +374,9 @@ API_AVAILABLE(ios(10))
     if (![appGroup hasPrefix:@"group."]) {
         return nil;
     }
-    NSString *accessGroup = [NSString stringWithFormat:@"%s.%@.session-storage", APP_CONFIG_TEAM_ID, [appGroup substringFromIndex:@"group.".length]];
     NSDictionary *item = @{
         (id)kSecClass: (id)kSecClassGenericPassword,
-        (id)kSecAttrAccessGroup: accessGroup,
+        (id)kSecAttrAccessGroup: appGroup,
         (id)kSecAttrService: @"app.swiftgram.session-storage",
         (id)kSecAttrAccount: @"v1",
         (id)kSecAttrSynchronizable: @NO

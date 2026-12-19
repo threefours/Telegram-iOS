@@ -567,14 +567,6 @@ aps_fragment = "" if telegram_aps_environment == "" else """
 <string>{telegram_aps_environment}</string>
 """.format(telegram_aps_environment=telegram_aps_environment)
 
-shared_session_keychain_fragment = """
-    <key>keychain-access-groups</key>
-    <array>
-        <string>{telegram_team_id}.$(CFBundleIdentifier)</string>
-        <string>{telegram_team_id}.{telegram_bundle_id}.session-storage</string>
-    </array>
-""".format(telegram_team_id = telegram_team_id, telegram_bundle_id = telegram_bundle_id)
-
 app_groups_fragment = """
     <key>com.apple.security.application-groups</key>
     <array>
@@ -619,7 +611,6 @@ plist_fragment(
     template = "".join([
         aps_fragment,
         app_groups_fragment,
-        shared_session_keychain_fragment,
         siri_fragment,
         associated_domains_fragment,
         icloud_fragment,
@@ -1137,7 +1128,7 @@ plist_fragment(
 <array>
     <string>group.{telegram_bundle_id}</string>
 </array>
-""".format(telegram_bundle_id = telegram_bundle_id) + shared_session_keychain_fragment,
+""".format(telegram_bundle_id = telegram_bundle_id),
 )
 
 ios_extension(
