@@ -11,6 +11,7 @@ load(
     "telegram_app_specific_url_scheme",
     "telegram_enable_icloud",
     "telegram_enable_siri",
+    "telegram_team_id",
 )
 
 objc_library(
@@ -22,6 +23,7 @@ objc_library(
     ]),
     copts = [
         "-Werror",
+        "-DAPP_CONFIG_TEAM_ID=\\\"{}\\\"".format(telegram_team_id),
         "-DAPP_SG_CONFIG=\\\"{}\\\"".format(sg_config.replace('"', '\\\\\\"')),
         "-DAPP_CONFIG_API_ID={}".format(telegram_api_id),
         "-DAPP_CONFIG_API_HASH=\\\"{}\\\"".format(telegram_api_hash),

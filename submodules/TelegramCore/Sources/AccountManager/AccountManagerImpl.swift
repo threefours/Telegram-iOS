@@ -63,11 +63,12 @@ public struct AccountManagerModifier<Types: AccountManagerTypes> {
 final class AccountManagerImpl<Types: AccountManagerTypes> {
     private let queue: Queue
     private let basePath: String
-    private let atomicStatePath: String
-    private let loginTokensPath: String
+    private let atomicStateFile: SessionStorageFile
+    private let loginTokensFile: SessionStorageFile
+    private let storageLock: SessionStorageFileLock
     private let temporarySessionId: Int64
     private let guardValueBox: ValueBox?
-    private let valueBox: ValueBox
+    private let valueBox: SqliteValueBox
     private let canCleanPasscodeMetadata: Bool
     private let resolveAccessChallenge: (PostboxAccessChallengeData?, Bool) throws -> PostboxAccessChallengeData?
     
@@ -95,41 +96,50 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
     private var noticeEntryViews = Bag<(MutableNoticeEntryView<Types>, ValuePipe<NoticeEntryView<Types>>)>()
     private var accessChallengeDataViews = Bag<(MutableAccessChallengeDataView, ValuePipe<AccessChallengeDataView>)>()
     
-    static func getCurrentRecords(basePath: String) -> (records: [AccountRecord<Types.Attribute>], currentId: AccountRecordId?) {
-        let atomicStatePath = "\(basePath)/atomic-state"
+    static func getCurrentRecords(basePath: String, storage: ValueBoxEncryptionParameters?) -> (records: [AccountRecord<Types.Attribute>], currentId: AccountRecordId?) {
         do {
-            let data = try Data(contentsOf: URL(fileURLWithPath: atomicStatePath))
+            let lock = try SessionStorageFileLock(path: basePath + "/session-storage.lock")
+            try lock.lock()
+            defer { lock.unlock() }
+            let current = storage?.usesLegacySessionStorage == true ? nil : storage
+            guard let data = try SessionStorageFile(path: basePath + "/atomic-state", key: current?.key.data, salt: current?.salt.data, purpose: "atomic-state").load() else {
+                return ([], nil)
+            }
             let atomicState = try JSONDecoder().decode(AccountManagerAtomicState<Types>.self, from: data)
             return (atomicState.records.sorted(by: { $0.key.int64 < $1.key.int64 }).map({ $1 }), atomicState.currentRecordId)
-        } catch let e {
-            postboxLog("decode atomic state error: \(e)")
-            postboxLogSync()
-            preconditionFailure()
+        } catch {
+            postboxLog("AccountManager: account index unavailable")
+            return ([], nil)
         }
     }
     
-    fileprivate init?(queue: Queue, basePath: String, isTemporary: Bool, isReadOnly: Bool, useCaches: Bool, removeDatabaseOnError: Bool, temporarySessionId: Int64, accessChallenge: AccountManagerAccessChallenge) {
+    fileprivate init?(queue: Queue, basePath: String, isTemporary: Bool, isReadOnly: Bool, useCaches: Bool, removeDatabaseOnError: Bool, temporarySessionId: Int64, accessChallenge: AccountManagerAccessChallenge, storage: ValueBoxEncryptionParameters?) {
         let startTime = CFAbsoluteTimeGetCurrent()
         
         self.queue = queue
         self.basePath = basePath
-        self.atomicStatePath = "\(basePath)/atomic-state"
-        self.loginTokensPath = "\(basePath)/login-tokens"
+        let current = storage?.usesLegacySessionStorage == true ? nil : storage
+        self.atomicStateFile = SessionStorageFile(path: basePath + "/atomic-state", key: current?.key.data, salt: current?.salt.data, purpose: "atomic-state")
+        self.loginTokensFile = SessionStorageFile(path: basePath + "/login-tokens", key: current?.key.data, salt: current?.salt.data, purpose: "login-tokens")
         self.temporarySessionId = temporarySessionId
         self.canCleanPasscodeMetadata = !isReadOnly && !isTemporary
         self.resolveAccessChallenge = accessChallenge.resolve
         let _ = try? FileManager.default.createDirectory(atPath: basePath, withIntermediateDirectories: true, attributes: nil)
-        guard let guardValueBox = SqliteValueBox(basePath: basePath + "/guard_db", queue: queue, isTemporary: isTemporary, isReadOnly: false, useCaches: useCaches, removeDatabaseOnError: removeDatabaseOnError, encryptionParameters: nil, upgradeProgress: { _ in }) else {
+        guard let lock = try? SessionStorageFileLock(path: basePath + "/session-storage.lock"), (try? lock.lock()) != nil else {
+            return nil
+        }
+        self.storageLock = lock
+        defer { lock.unlock() }
+        guard let guardValueBox = SqliteValueBox(basePath: basePath + "/guard_db", queue: queue, isTemporary: isTemporary, isReadOnly: false, useCaches: useCaches, removeDatabaseOnError: storage == nil && removeDatabaseOnError, encryptionParameters: storage, upgradeProgress: { _ in }) else {
             postboxLog("Could not open guard value box at \(basePath + "/guard_db")")
             postboxLogSync()
-            preconditionFailure()
             return nil
         }
         self.guardValueBox = guardValueBox
         
         var valueBox: SqliteValueBox?
         for i in 0 ..< 3 {
-            if let valueBoxValue = SqliteValueBox(basePath: basePath + "/db", queue: queue, isTemporary: isTemporary, isReadOnly: isReadOnly, useCaches: useCaches, removeDatabaseOnError: removeDatabaseOnError, encryptionParameters: nil, upgradeProgress: { _ in }) {
+            if let valueBoxValue = SqliteValueBox(basePath: basePath + "/db", queue: queue, isTemporary: isTemporary, isReadOnly: isReadOnly, useCaches: useCaches, removeDatabaseOnError: storage == nil && removeDatabaseOnError, encryptionParameters: storage, upgradeProgress: { _ in }) {
                 valueBox = valueBoxValue
                 break
             } else {
@@ -142,7 +152,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
         guard let valueBox = valueBox else {
             postboxLog("Giving up on opening value box at \(basePath + "/db")")
             postboxLogSync()
-            preconditionFailure()
+            return nil
         }
         self.valueBox = valueBox
         
@@ -151,7 +161,13 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
         self.sharedDataTable = AccountManagerSharedDataTable(valueBox: self.valueBox, table: AccountManagerSharedDataTable.tableSpec(2), useCaches: useCaches)
         self.noticeTable = NoticeTable(valueBox: self.valueBox, table: NoticeTable.tableSpec(3), useCaches: useCaches)
 
-        let isFreshInstallation = !FileManager.default.fileExists(atPath: self.atomicStatePath)
+        let indexData: Data?
+        do {
+            indexData = try self.atomicStateFile.load()
+        } catch {
+            return nil
+        }
+        let isFreshInstallation = indexData == nil
             && self.legacyRecordTable.getRecords().isEmpty
             && self.legacyMetadataTable.getAccessChallengeData() == .none
         do {
@@ -161,33 +177,21 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
         }
         
         do {
-            let data = try Data(contentsOf: URL(fileURLWithPath: self.atomicStatePath))
-            do {
+            if let data = indexData {
                 let atomicState = try JSONDecoder().decode(AccountManagerAtomicState<Types>.self, from: data)
                 self.currentAtomicState = atomicState
-            } catch let e {
-                postboxLog("decode atomic state error: \(e)")
-                postboxLogSync()
-                
-                if removeDatabaseOnError {
-                    let _ = try? FileManager.default.removeItem(atPath: self.atomicStatePath)
-                }
-                preconditionFailure()
-            }
-        } catch let e {
-            postboxLog("load atomic state error: \(e)")
-            postboxLogSync()
-            
-            if removeDatabaseOnError {
+            } else if !isReadOnly && (!isTemporary || (storage == nil && removeDatabaseOnError)) {
                 var legacyRecordDict: [AccountRecordId: AccountRecord<Types.Attribute>] = [:]
                 for record in self.legacyRecordTable.getRecords() {
                     legacyRecordDict[record.id] = record
                 }
                 self.currentAtomicState = AccountManagerAtomicState(records: legacyRecordDict, currentRecordId: self.legacyMetadataTable.getCurrentAccountId(), currentAuthRecord: self.legacyMetadataTable.getCurrentAuthAccount(), accessChallengeData: self.legacyMetadataTable.getAccessChallengeData())
-                self.syncAtomicStateToFile()
+                try self.writeAtomicState()
             } else {
-                preconditionFailure()
+                return nil
             }
+        } catch {
+            return nil
         }
         
         let tableAccessChallengeData = self.legacyMetadataTable.getAccessChallengeData()
@@ -197,7 +201,11 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
             }
         } else if tableAccessChallengeData != .none {
             self.currentAtomicState.accessChallengeData = tableAccessChallengeData
-            self.syncAtomicStateToFile()
+            do {
+                try self.writeAtomicState()
+            } catch {
+                return nil
+            }
         }
         
         do {
@@ -209,7 +217,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
                     self.legacyMetadataTable.setAccessChallengeData(migrated)
                     self.valueBox.commit()
                     self.currentAtomicState.accessChallengeData = migrated
-                    self.syncAtomicStateToFile()
+                    try self.writeAtomicState()
                 }
                 self.cleanPasscodeMetadataIfNeeded()
                 try accessChallenge.finishInitialization()
@@ -233,7 +241,29 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
         assert(self.queue.isCurrent())
     }
 
-    fileprivate func transactionSync<T>(ignoreDisabled: Bool, _ f: (AccountManagerModifier<Types>) -> T) -> T {
+    fileprivate func transactionSync<T>(ignoreDisabled: Bool, _ f: (AccountManagerModifier<Types>) -> T) throws -> T {
+        try self.storageLock.lock()
+        defer { self.storageLock.unlock() }
+        if let data = try self.atomicStateFile.load() {
+            let updated = try JSONDecoder().decode(AccountManagerAtomicState<Types>.self, from: data)
+            for id in Set(self.currentAtomicState.records.keys).union(updated.records.keys) where self.currentAtomicState.records[id] != updated.records[id] {
+                self.currentRecordOperations.append(.set(id: id, record: updated.records[id]))
+            }
+            if let id = updated.currentRecordId, self.currentAtomicState.currentRecordId != id {
+                self.currentMetadataOperations.append(.updateCurrentAccountId(id))
+            }
+            let currentAuth = self.currentAtomicState.currentAuthRecord
+            let updatedAuth = updated.currentAuthRecord
+            if currentAuth?.id != updatedAuth?.id || !(currentAuth?.attributes ?? []).elementsEqual(updatedAuth?.attributes ?? [], by: { $0.isEqual(to: $1) }) {
+                self.currentMetadataOperations.append(.updateCurrentAuthAccountRecord(updated.currentAuthRecord))
+            }
+            if self.currentAtomicState.accessChallengeData != updated.accessChallengeData {
+                self.currentUpdatedAccessChallengeData = updated.accessChallengeData
+            }
+            self.currentAtomicState = updated
+        } else {
+            throw SessionStorageFile.Failure.verificationFailed
+        }
         self.valueBox.begin()
 
         let transaction = AccountManagerModifier<Types>(getRecords: {
@@ -328,6 +358,18 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
 
         let result = f(transaction)
 
+        if self.currentAtomicStateUpdated {
+            do {
+                try self.writeAtomicState()
+            } catch {
+                self.valueBox.rollback()
+                self.clearPendingChanges()
+                for table in self.tables {
+                    table.clearMemoryCache()
+                }
+                throw error
+            }
+        }
         self.beforeCommit()
 
         self.valueBox.commit()
@@ -338,9 +380,11 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
     fileprivate func transaction<T>(ignoreDisabled: Bool, _ f: @escaping (AccountManagerModifier<Types>) -> T) -> Signal<T, NoError> {
         return Signal { subscriber in
             self.queue.justDispatch {
-                let result = self.transactionSync(ignoreDisabled: ignoreDisabled, f)
-                
-                subscriber.putNext(result)
+                do {
+                    subscriber.putNext(try self.transactionSync(ignoreDisabled: ignoreDisabled, f))
+                } catch {
+                    postboxLog("AccountManager: account storage unavailable; transaction not started")
+                }
                 subscriber.putCompletion()
             }
             return EmptyDisposable
@@ -371,6 +415,8 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
         )
         let atomicStateData = try JSONEncoder().encode(atomicState)
 
+        try self.storageLock.lock()
+        defer { self.storageLock.unlock() }
         self.valueBox.begin()
         var transactionOpen = true
         defer {
@@ -386,7 +432,7 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
             } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
             }
 
-            try atomicStateData.write(to: URL(fileURLWithPath: self.atomicStatePath), options: .atomic)
+            try self.atomicStateFile.store(atomicStateData, allowLegacy: true)
             self.legacyMetadataTable.setAccessChallengeData(legacy)
             self.currentAtomicState = atomicState
             self.valueBox.commit()
@@ -412,25 +458,16 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
             return
         }
 
-        (self.valueBox as? SqliteValueBox)?.vacuum()
+        self.valueBox.vacuum()
         try? Data([1]).write(to: URL(fileURLWithPath: marker), options: .atomic)
     }
 
-    private func syncAtomicStateToFile() {
-        if let data = try? JSONEncoder().encode(self.currentAtomicState) {
-            if let _ = try? data.write(to: URL(fileURLWithPath: self.atomicStatePath), options: [.atomic]) {
-            } else {
-                postboxLogSync()
-                preconditionFailure()
-            }
-        } else {
-            postboxLogSync()
-            preconditionFailure()
-        }
+    private func writeAtomicState() throws {
+        try self.atomicStateFile.store(JSONEncoder().encode(self.currentAtomicState), allowLegacy: true)
     }
-    
+
     private func getLoginTokens() -> [Data] {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: self.loginTokensPath)) else {
+        guard let data = try? self.loginTokensFile.load() else {
             return []
         }
         guard let list = try? JSONDecoder().decode([Data].self, from: data) else {
@@ -440,17 +477,17 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
     }
     
     private func setLoginTokens(list: [Data]) {
-        if let data = try? JSONEncoder().encode(list) {
-            if let _ = try? data.write(to: URL(fileURLWithPath: self.loginTokensPath), options: [.atomic]) {
+        do {
+            if let data = try self.loginTokensFile.load() {
+                _ = try JSONDecoder().decode([Data].self, from: data)
             }
+            try self.loginTokensFile.store(JSONEncoder().encode(list), allowLegacy: true)
+        } catch {
+            postboxLog("AccountManager: login tokens were not saved")
         }
     }
     
     private func beforeCommit() {
-        if self.currentAtomicStateUpdated {
-            self.syncAtomicStateToFile()
-        }
-        
         if !self.currentRecordOperations.isEmpty || !self.currentMetadataOperations.isEmpty {
             for (view, pipe) in self.recordsViews.copyItems() {
                 if view.replay(operations: self.currentRecordOperations, metadataOperations: self.currentMetadataOperations) {
@@ -483,16 +520,19 @@ final class AccountManagerImpl<Types: AccountManagerTypes> {
             }
         }
         
+        self.clearPendingChanges()
+        for table in self.tables {
+            table.beforeCommit()
+        }
+    }
+
+    private func clearPendingChanges() {
         self.currentRecordOperations.removeAll()
         self.currentMetadataOperations.removeAll()
         self.currentUpdatedSharedDataKeys.removeAll()
         self.currentUpdatedNoticeEntryKeys.removeAll()
         self.currentUpdatedAccessChallengeData = nil
         self.currentAtomicStateUpdated = false
-        
-        for table in self.tables {
-            table.beforeCommit()
-        }
     }
     
     fileprivate func accountRecords() -> Signal<AccountRecordsView<Types>, NoError> {
@@ -720,24 +760,24 @@ public final class AccountManager<Types: AccountManagerTypes> {
     private let impl: QueueLocalObject<AccountManagerImpl<Types>>
     public let temporarySessionId: Int64
     
-    public static func getCurrentRecords(basePath: String) -> (records: [AccountRecord<Types.Attribute>], currentId: AccountRecordId?) {
-        return AccountManagerImpl<Types>.getCurrentRecords(basePath: basePath)
+    public static func getCurrentRecords(basePath: String, storage: EngineValueBoxEncryptionParameters? = nil) -> (records: [AccountRecord<Types.Attribute>], currentId: AccountRecordId?) {
+        return AccountManagerImpl<Types>.getCurrentRecords(basePath: basePath, storage: storage)
     }
     
-    public init(basePath: String, isTemporary: Bool, isReadOnly: Bool, useCaches: Bool, removeDatabaseOnError: Bool, accessChallenge: AccountManagerAccessChallenge) {
+    public init?(basePath: String, isTemporary: Bool, isReadOnly: Bool, useCaches: Bool, removeDatabaseOnError: Bool, accessChallenge: AccountManagerAccessChallenge, storage: EngineValueBoxEncryptionParameters? = nil) {
         self.queue = sharedQueue
         self.basePath = basePath
         var temporarySessionId: Int64 = 0
         arc4random_buf(&temporarySessionId, 8)
         self.temporarySessionId = temporarySessionId
         let queue = self.queue
+        var opened: AccountManagerImpl<Types>?
+        queue.sync {
+            opened = AccountManagerImpl<Types>(queue: queue, basePath: basePath, isTemporary: isTemporary, isReadOnly: isReadOnly, useCaches: useCaches, removeDatabaseOnError: removeDatabaseOnError, temporarySessionId: temporarySessionId, accessChallenge: accessChallenge, storage: storage)
+        }
+        guard let opened else { return nil }
         self.impl = QueueLocalObject(queue: queue, generate: {
-            if let value = AccountManagerImpl<Types>(queue: queue, basePath: basePath, isTemporary: isTemporary, isReadOnly: isReadOnly, useCaches: useCaches, removeDatabaseOnError: removeDatabaseOnError, temporarySessionId: temporarySessionId, accessChallenge: accessChallenge) {
-                return value
-            } else {
-                postboxLogSync()
-                preconditionFailure()
-            }
+            return opened
         })
         self.mediaBox = MediaBox(basePath: basePath + "/media", isMainProcess: removeDatabaseOnError)
     }

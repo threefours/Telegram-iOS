@@ -173,11 +173,12 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
         
         initializeAccountManagement()
-        let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false)
+        var legacyMode: ObjCBool = false
+        guard let material = BuildConfig.extensionSessionEncryptionParameters(rootPath, appGroup: appGroupName, legacyMode: &legacyMode) else { return }
+        let legacy = BuildConfig.legacySessionEncryptionParameters(rootPath)
+        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: .init(data: material.key)!, salt: .init(data: material.salt)!, sessionStorage: true, legacySessionKey: legacy.map { $0.key + $0.salt }, allowsUnmigratedSessionDatabase: legacyMode.boolValue || legacy != nil, usesLegacySessionStorage: legacyMode.boolValue)
+        guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false, storage: encryptionParameters) else { return }
         self.accountManager = accountManager
-        
-        let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
         self.encryptionParameters = encryptionParameters
         
         // One read of the account records serves both the account list and the choice of the
@@ -248,7 +249,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             |> mapToSignal { account -> Signal<Account?, NoError> in
                 if let account = account {
                     switch account {
-                        case .upgrading:
+                        case .upgrading, .storageUnavailable:
                             return .single(nil)
                         case let .authorized(account):
                             return applicationSettings(accountManager: accountManager)
@@ -1013,11 +1014,13 @@ private final class WidgetIntentHandler {
         
         initializeAccountManagement()
         
-        let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
+        var legacyMode: ObjCBool = false
+        guard let material = BuildConfig.extensionSessionEncryptionParameters(rootPath, appGroup: appGroupName, legacyMode: &legacyMode) else { return }
+        let legacy = BuildConfig.legacySessionEncryptionParameters(rootPath)
+        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: .init(data: material.key)!, salt: .init(data: material.salt)!, sessionStorage: true, legacySessionKey: legacy.map { $0.key + $0.salt }, allowsUnmigratedSessionDatabase: legacyMode.boolValue || legacy != nil, usesLegacySessionStorage: legacyMode.boolValue)
         self.encryptionParameters = encryptionParameters
-        
-        let view = AccountManager<TelegramAccountManagerTypes>.getCurrentRecords(basePath: rootPath + "/accounts-metadata")
+
+        let view = AccountManager<TelegramAccountManagerTypes>.getCurrentRecords(basePath: rootPath + "/accounts-metadata", storage: encryptionParameters)
         
         var result: [(AccountRecordId, Int, PeerId, Bool)] = []
         for record in view.records {

@@ -160,11 +160,13 @@ private struct AccountAttributes: Equatable {
 
 private enum AddedAccountResult {
     case upgrading(Float)
+    case storageUnavailable
     case ready(AccountRecordId, Account?, Int32, AccountInitialData)
 }
 
 private enum AddedAccountsResult {
     case upgrading(Float)
+    case storageUnavailable
     case ready([(AccountRecordId, Account?, Int32, AccountInitialData)])
 }
 
@@ -638,7 +640,8 @@ public final class SharedAccountContextImpl: SharedAccountContext {
         let startTime = CFAbsoluteTimeGetCurrent()
         
         let differenceDisposable = MetaDisposable()
-        let _ = (accountManager.accountRecords()
+        let openAttempt = ValuePromise(0)
+        let accountRecords = accountManager.accountRecords()
         |> map { view -> (AccountRecordId?, [AccountRecordId: AccountAttributes], (AccountRecordId, Bool)?) in
             print("SharedAccountContextImpl: records appeared in \(CFAbsoluteTimeGetCurrent() - startTime)")
             
@@ -702,9 +705,11 @@ public final class SharedAccountContextImpl: SharedAccountContext {
             }
             return true
         })
-        |> deliverOnMainQueue).start(next: { primaryId, records, authRecord in
+        let _ = (combineLatest(accountRecords, openAttempt.get())
+        |> deliverOnMainQueue).start(next: { accountRecords, attempt in
+            let (primaryId, records, authRecord) = accountRecords
             var addedSignals: [Signal<AddedAccountResult, NoError>] = []
-            var addedAuthSignal: Signal<UnauthorizedAccount?, NoError> = .single(nil)
+            var addedAuthSignal: Signal<(UnauthorizedAccount?, Bool), NoError> = .single((nil, false))
             for (id, attributes) in records {
                 if self.activeAccountsValue?.accounts.firstIndex(where: { $0.0 == id}) == nil {
                     addedSignals.append(accountWithId(accountManager: accountManager, networkArguments: networkArguments, id: id, encryptionParameters: encryptionParameters, supplementary: !applicationBindings.isMainApp, isSupportUser: attributes.isSupportUser, rootPath: rootPath, beginWithTestingEnvironment: attributes.isTestingEnvironment, backupData: attributes.backupData, auxiliaryMethods: makeTelegramAccountAuxiliaryMethods(uploadInBackground: appDelegate?.uploadInBackround))
@@ -724,6 +729,8 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                                 }
                             case let .upgrading(progress):
                                 return .single(.upgrading(progress))
+                            case .storageUnavailable:
+                                return .single(.storageUnavailable)
                             default:
                                 return .single(.ready(id, nil, attributes.sortIndex, (nil, nil, nil, EngineAvailableColorOptions(hash: 0, options: []), EngineAvailableColorOptions(hash: 0, options: []))))
                         }
@@ -732,14 +739,16 @@ public final class SharedAccountContextImpl: SharedAccountContext {
             }
             if let authRecord = authRecord, authRecord.0 != self.activeAccountsValue?.currentAuth?.id {
                 addedAuthSignal = accountWithId(accountManager: accountManager, networkArguments: networkArguments, id: authRecord.0, encryptionParameters: encryptionParameters, supplementary: !applicationBindings.isMainApp, isSupportUser: false, rootPath: rootPath, beginWithTestingEnvironment: authRecord.1, backupData: nil, auxiliaryMethods: makeTelegramAccountAuxiliaryMethods(uploadInBackground: appDelegate?.uploadInBackround))
-                |> mapToSignal { result -> Signal<UnauthorizedAccount?, NoError> in
+                |> mapToSignal { result -> Signal<(UnauthorizedAccount?, Bool), NoError> in
                     switch result {
                         case let .unauthorized(account):
-                            return .single(account)
+                            return .single((account, false))
+                        case .storageUnavailable:
+                            return .single((nil, true))
                         case .upgrading:
                             return .complete()
                         default:
-                            return .single(nil)
+                            return .single((nil, false))
                     }
                 }
             }
@@ -757,6 +766,8 @@ public final class SharedAccountContextImpl: SharedAccountContext {
                         case let .upgrading(progress):
                             hasItemsWithProgress = true
                             totalProgress += progress
+                        case .storageUnavailable:
+                            return .storageUnavailable
                     }
                 }
                 if hasItemsWithProgress, !results.isEmpty {
@@ -767,11 +778,25 @@ public final class SharedAccountContextImpl: SharedAccountContext {
             }
             
             differenceDisposable.set((combineLatest(queue: .mainQueue(), mappedAddedAccounts, addedAuthSignal)
-            |> deliverOnMainQueue).start(next: { mappedAddedAccounts, authAccount in
+            |> deliverOnMainQueue).start(next: { mappedAddedAccounts, authResult in
                 print("SharedAccountContextImpl: accounts processed in \(CFAbsoluteTimeGetCurrent() - startTime)")
-                
+
+                let (authAccount, authStorageUnavailable) = authResult
+                let showStorageError = {
+                    self.displayUpgradeProgress(nil)
+                    appDelegate?.presentSessionStorageError {
+                        openAttempt.set(attempt + 1)
+                    }
+                }
+                if authStorageUnavailable {
+                    showStorageError()
+                    return
+                }
                 var addedAccounts: [(AccountRecordId, Account?, Int32, AccountInitialData)] = []
                 switch mappedAddedAccounts {
+                    case .storageUnavailable:
+                        showStorageError()
+                        return
                     case let .upgrading(progress):
                         self.displayUpgradeProgress(progress)
                         return

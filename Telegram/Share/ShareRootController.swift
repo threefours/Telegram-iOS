@@ -45,8 +45,10 @@ class ShareRootController: UIViewController {
             
             let rootPath = appGroupUrl.path + "/telegram-data"
             
-            let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-            let encryptionParameters: (Data, Data) = (deviceSpecificEncryptionParameters.key, deviceSpecificEncryptionParameters.salt)
+            var legacyMode: ObjCBool = false
+            guard let material = BuildConfig.extensionSessionEncryptionParameters(rootPath, appGroup: appGroupName, legacyMode: &legacyMode) else { return }
+            let legacy = BuildConfig.legacySessionEncryptionParameters(rootPath)
+            let encryptionParameters = EngineValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: .init(data: material.key)!, salt: .init(data: material.salt)!, sessionStorage: true, legacySessionKey: legacy.map { $0.key + $0.salt }, allowsUnmigratedSessionDatabase: legacyMode.boolValue || legacy != nil, usesLegacySessionStorage: legacyMode.boolValue)
             
             let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
             
@@ -57,11 +59,7 @@ class ShareRootController: UIViewController {
                     appGroupPath: appGroupUrl.path,
                     accountManager: accountManager,
                     appLockContext: appLockContext,
-                    encryptionParameters: EngineValueBoxEncryptionParameters(
-                        forceEncryptionIfNoSet: false,
-                        key: EngineValueBoxEncryptionParameters.Key(data: encryptionParameters.0)!,
-                        salt: EngineValueBoxEncryptionParameters.Salt(data: encryptionParameters.1)!
-                    ),
+                    encryptionParameters: encryptionParameters,
                     applicationBindings: applicationBindings,
                     initialPresentationDataAndSettings: InitialPresentationDataAndSettings,
                     networkArguments: networkArguments,

@@ -367,99 +367,69 @@ API_AVAILABLE(ios(10))
     return result;
 }
 
-+ (DeviceSpecificEncryptionParameters * _Nonnull)deviceSpecificEncryptionParameters:(NSString * _Nonnull)rootPath baseAppBundleId:(NSString * _Nonnull)baseAppBundleId {
-    CFAbsoluteTime startTime = CFAbsoluteTimeGetCurrent();
-    
-    NSString *filePath = [rootPath stringByAppendingPathComponent:@".tempkey"];
-    //NSString *encryptedPath = [rootPath stringByAppendingPathComponent:@".tempkeyEncrypted"];
-    
-    // The app and its extensions (notification service, widget, intents) derive the key
-    // independently. Two processes that both find no key (or both find a 32-byte key that
-    // still needs a salt) would each generate different random material and the last
-    // writer would win, leaving the other's freshly keyed database unreadable. Serialize
-    // the read-generate-write sequence with an advisory lock held across the whole step.
-    NSString *lockPath = [rootPath stringByAppendingPathComponent:@".tempkey.lock"];
-    // Bounded: the holder may be suspended by iOS between taking and releasing the lock,
-    // and a blocked waiter would stall the app's launch or burn an extension's budget. After
-    // ~2 s proceed unlocked, which is what this code always did before the lock existed.
-    int lockFd = open([lockPath fileSystemRepresentation], O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR);
-    BOOL locked = NO;
-    if (lockFd >= 0) {
-        for (int attempt = 0; attempt < 100; attempt++) {
-            if (flock(lockFd, LOCK_EX | LOCK_NB) == 0) {
-                locked = YES;
-                break;
-            }
-            if (errno != EWOULDBLOCK) {
-                break;
-            }
-            usleep(20 * 1000);
-        }
-        if (!locked) {
-            NSLog(@"deviceSpecificEncryptionParameters: proceeding without the key lock");
-        }
++ (DeviceSpecificEncryptionParameters * _Nullable)sharedSessionEncryptionParametersForAppGroup:(NSString * _Nonnull)appGroup createIfMissing:(BOOL)createIfMissing missing:(BOOL * _Nullable)missing {
+    if (missing != NULL) {
+        *missing = NO;
     }
-    
-    NSData *currentData = [NSData dataWithContentsOfFile:filePath];
-    NSData *resultData = nil;
-    if (currentData != nil && currentData.length == 32 + 16) {
-        resultData = currentData;
+    if (![appGroup hasPrefix:@"group."]) {
+        return nil;
     }
-    if (resultData == nil) {
-        NSMutableData *randomData = [[NSMutableData alloc] initWithLength:32 + 16];
-        if (SecRandomCopyBytes(kSecRandomDefault, randomData.length, randomData.mutableBytes) != errSecSuccess) {
-            // This buffer becomes the database key and is persisted; it must never
-            // be left at the all-zero contents initWithLength: gave it. arc4random_buf
-            // cannot fail.
-            arc4random_buf(randomData.mutableBytes, randomData.length);
+    NSString *accessGroup = [NSString stringWithFormat:@"%s.%@.session-storage", APP_CONFIG_TEAM_ID, [appGroup substringFromIndex:@"group.".length]];
+    NSDictionary *item = @{
+        (id)kSecClass: (id)kSecClassGenericPassword,
+        (id)kSecAttrAccessGroup: accessGroup,
+        (id)kSecAttrService: @"app.swiftgram.session-storage",
+        (id)kSecAttrAccount: @"v1",
+        (id)kSecAttrSynchronizable: @NO
+    };
+    NSMutableDictionary *lookup = [item mutableCopy];
+    lookup[(id)kSecMatchLimit] = (id)kSecMatchLimitOne;
+    lookup[(id)kSecReturnData] = @YES;
+    CFTypeRef value = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)lookup, &value);
+    if (status == errSecItemNotFound && createIfMissing && [NSBundle.mainBundle.bundlePath.pathExtension isEqualToString:@"app"]) {
+        NSMutableData *material = [NSMutableData dataWithLength:48];
+        if (SecRandomCopyBytes(kSecRandomDefault, material.length, material.mutableBytes) != errSecSuccess) {
+            return nil;
         }
-        if (currentData != nil && currentData.length == 32) { // upgrade key with salt
-            [currentData getBytes:randomData.mutableBytes length:32];
+        NSMutableDictionary *insert = [item mutableCopy];
+        insert[(id)kSecValueData] = material;
+        insert[(id)kSecAttrAccessible] = (id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+        status = SecItemAdd((__bridge CFDictionaryRef)insert, NULL);
+        if (status != errSecSuccess && status != errSecDuplicateItem) {
+            return nil;
         }
-        resultData = randomData;
-        // Atomic: a reader that does not take the lock (older builds) must never see a
-        // torn write, which is indistinguishable from "no key yet".
-        [resultData writeToFile:filePath atomically:true];
+        status = SecItemCopyMatching((__bridge CFDictionaryRef)lookup, &value);
     }
-    
-    if (lockFd >= 0) {
-        if (locked) {
-            flock(lockFd, LOCK_UN);
+
+    NSData *material = CFBridgingRelease(value);
+    if (status != errSecSuccess || ![material isKindOfClass:NSData.class] || material.length != 48) {
+        if (missing != NULL) {
+            *missing = status == errSecItemNotFound;
         }
-        close(lockFd);
+        return nil;
     }
-    
-    /*if (@available(iOS 11, *)) {
-        NSData *currentEncryptedData = [NSData dataWithContentsOfFile:encryptedPath];
-        
-        LocalPrivateKey *localPrivateKey = [self getLocalPrivateKey:baseAppBundleId];
-        
-        if (localPrivateKey == nil) {
-            localPrivateKey = [self addLocalPrivateKey:baseAppBundleId];
-        }
-    
-        if (localPrivateKey != nil) {
-            if (currentEncryptedData != nil) {
-                NSData *decryptedData = [localPrivateKey decrypt:currentEncryptedData];
-                
-                if (![resultData isEqualToData:decryptedData]) {
-                    NSData *encryptedData = [localPrivateKey encrypt:resultData];
-                    [encryptedData writeToFile:encryptedPath atomically:false];
-                    //assert(false);
-                }
-            } else {
-                NSData *encryptedData = [localPrivateKey encrypt:resultData];
-                [encryptedData writeToFile:encryptedPath atomically:false];
-            }
-        }
-    }*/
-    
-    CFAbsoluteTime endTime = CFAbsoluteTimeGetCurrent();
-    NSLog(@"deviceSpecificEncryptionParameters took %f ms", (endTime - startTime) * 1000.0);
-    
-    NSData *key = [resultData subdataWithRange:NSMakeRange(0, 32)];
-    NSData *salt = [resultData subdataWithRange:NSMakeRange(32, 16)];
-    return [[DeviceSpecificEncryptionParameters alloc] initWithKey:key salt:salt];
+    return [[DeviceSpecificEncryptionParameters alloc] initWithKey:[material subdataWithRange:NSMakeRange(0, 32)]
+        salt:[material subdataWithRange:NSMakeRange(32, 16)]];
+}
+
++ (DeviceSpecificEncryptionParameters * _Nullable)legacySessionEncryptionParameters:(NSString * _Nonnull)rootPath {
+    NSData *material = [NSData dataWithContentsOfFile:[rootPath stringByAppendingPathComponent:@".tempkey"]];
+    if (material.length != 48) {
+        return nil;
+    }
+    return [[DeviceSpecificEncryptionParameters alloc] initWithKey:[material subdataWithRange:NSMakeRange(0, 32)]
+        salt:[material subdataWithRange:NSMakeRange(32, 16)]];
+}
+
++ (DeviceSpecificEncryptionParameters * _Nullable)extensionSessionEncryptionParameters:(NSString * _Nonnull)rootPath appGroup:(NSString * _Nonnull)appGroup legacyMode:(BOOL * _Nonnull)legacyMode {
+    BOOL missing = NO;
+    DeviceSpecificEncryptionParameters *result = [self sharedSessionEncryptionParametersForAppGroup:appGroup createIfMissing:NO missing:&missing];
+    *legacyMode = missing;
+    if (missing) {
+        return [self legacySessionEncryptionParameters:rootPath];
+    }
+    return result;
 }
 
 + (dispatch_queue_t)encryptionQueue {

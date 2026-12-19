@@ -49,11 +49,19 @@ public struct ValueBoxEncryptionParameters {
     public let forceEncryptionIfNoSet: Bool
     public let key: Key
     public let salt: Salt
+    public let sessionStorage: Bool
+    public let legacySessionKey: Data?
+    public let allowsUnmigratedSessionDatabase: Bool
+    public let usesLegacySessionStorage: Bool
     
-    public init(forceEncryptionIfNoSet: Bool, key: Key, salt: Salt) {
+    public init(forceEncryptionIfNoSet: Bool, key: Key, salt: Salt, sessionStorage: Bool = false, legacySessionKey: Data? = nil, allowsUnmigratedSessionDatabase: Bool = false, usesLegacySessionStorage: Bool = false) {
         self.forceEncryptionIfNoSet = forceEncryptionIfNoSet
         self.key = key
         self.salt = salt
+        self.sessionStorage = sessionStorage
+        self.legacySessionKey = legacySessionKey
+        self.allowsUnmigratedSessionDatabase = allowsUnmigratedSessionDatabase
+        self.usesLegacySessionStorage = usesLegacySessionStorage
     }
 }
 

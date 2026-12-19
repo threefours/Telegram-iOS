@@ -310,6 +310,50 @@ final class SqliteValueBoxRecoveryPolicyTests: XCTestCase {
         XCTAssertNotNil(plaintextReader, "the file is still the owner's plaintext database")
         XCTAssertEqual(plaintextReader.flatMap { self.readRow($0, key: 5) }, [5, 5])
     }
+
+    func testSessionMigrationKeepsOriginalOnFailureAndEncryptsOnRetry() throws {
+        let owner = try XCTUnwrap(self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: false))
+        self.writeRow(owner, key: 5, value: [5, 5])
+        self.close(owner)
+        let key = self.makeEncryptionParameters(seed: 7)
+        let target = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: true, key: key.key, salt: key.salt, sessionStorage: true)
+
+        SqliteValueBox.setReencryptionStepObserver(databasePath: self.databasePath) { $0 != .verified }
+        defer { SqliteValueBox.setReencryptionStepObserver(databasePath: self.databasePath, nil) }
+        XCTAssertFalse(SqliteValueBox.migrateSessionDatabase(basePath: self.basePath, target: target, legacy: nil))
+        let legacy = try XCTUnwrap(self.open(isTemporary: true, isReadOnly: false, removeDatabaseOnError: false))
+        XCTAssertEqual(self.readRow(legacy, key: 5), [5, 5])
+        self.close(legacy)
+
+        SqliteValueBox.setReencryptionStepObserver(databasePath: self.databasePath, nil)
+        XCTAssertTrue(SqliteValueBox.migrateSessionDatabase(basePath: self.basePath, target: target, legacy: nil))
+        XCTAssertTrue(SqliteValueBox.migrateSessionDatabase(basePath: self.basePath, target: target, legacy: nil))
+        XCTAssertNil(self.open(isTemporary: true, isReadOnly: false, removeDatabaseOnError: false))
+        let encrypted = try XCTUnwrap(self.open(isTemporary: true, isReadOnly: false, removeDatabaseOnError: false, encryptionParameters: target))
+        XCTAssertEqual(self.readRow(encrypted, key: 5), [5, 5])
+    }
+
+    func testProtectedOpenReturnsUnavailableWhileWriterIsBusyAndReopensOnRetry() throws {
+        let material = self.makeEncryptionParameters(seed: 9)
+        let parameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: true, key: material.key, salt: material.salt, sessionStorage: true)
+        let owner = try XCTUnwrap(self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: true, encryptionParameters: parameters))
+        self.writeRow(owner, key: 9, value: [9])
+        self.close(owner)
+
+        let key = SqliteValueBox.cipherHexKey(key: parameters.key, salt: parameters.salt)
+        let holder = try SqliteValueBox.openCipherConnection(path: self.databasePath, readOnly: false, hexKey: key).get()
+        XCTAssertTrue(holder.execute("BEGIN IMMEDIATE"))
+        let reader = try SqliteValueBox.openCipherConnection(path: self.databasePath, readOnly: true, hexKey: key).get()
+        XCTAssertEqual(SqliteValueBox.probeSchemaCode(reader), SQLITE_OK)
+        XCTAssertTrue(SqliteValueBox.closeConnection(reader))
+
+        XCTAssertNil(self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: true, encryptionParameters: parameters))
+
+        XCTAssertTrue(holder.execute("ROLLBACK"))
+        XCTAssertTrue(SqliteValueBox.closeConnection(holder))
+        let reopened = try XCTUnwrap(self.open(isTemporary: false, isReadOnly: false, removeDatabaseOnError: true, encryptionParameters: parameters))
+        XCTAssertEqual(self.readRow(reopened, key: 9), [9])
+    }
 }
 
 /// Runs after `SqliteValueBoxRecoveryPolicyTests` (XCTest orders classes by name); kept
