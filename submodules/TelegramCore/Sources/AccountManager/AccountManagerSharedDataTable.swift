@@ -4,6 +4,10 @@ import Postbox
 final class AccountManagerSharedDataTable: Table {
     
     private var values:[ValueBoxKey : PreferencesEntry] = [:]
+
+    override func clearMemoryCache() {
+        self.values.removeAll()
+    }
     
     static func tableSpec(_ id: Int32) -> ValueBoxTable {
         return ValueBoxTable(id: id, keyType: .binary, compactValuesOnCreation: false)
@@ -36,4 +40,3 @@ final class AccountManagerSharedDataTable: Table {
         }
     }
 }
-

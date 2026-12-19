@@ -101,8 +101,13 @@ private func getCommonTimeline(friends: [Friend]?, in context: TimelineProviderC
     
     initializeAccountManagement()
     
-    let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-    let encryptionParameters = EngineValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: EngineValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: EngineValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
+    var legacyMode: ObjCBool = false
+    guard let material = BuildConfig.extensionSessionEncryptionParameters(rootPath, appGroup: appGroupName, legacyMode: &legacyMode) else {
+        completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .recent)], policy: .atEnd))
+        return
+    }
+    let legacy = BuildConfig.legacySessionEncryptionParameters(rootPath)
+    let encryptionParameters = EngineValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: .init(data: material.key)!, salt: .init(data: material.salt)!, sessionStorage: true, legacySessionKey: legacy.map { $0.key + $0.salt }, allowsUnmigratedSessionDatabase: legacyMode.boolValue || legacy != nil, usesLegacySessionStorage: legacyMode.boolValue)
     
     var itemsByAccount: [Int64: [(Int64, Friend)]] = [:]
     var itemOrder: [(Int64, Int64)] = []

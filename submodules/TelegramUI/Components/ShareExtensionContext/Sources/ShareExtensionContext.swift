@@ -99,13 +99,13 @@ public struct ShareRootControllerInitializationData {
     public let apiId: Int32
     public let apiHash: String
     public let languagesCategory: String
-    public let encryptionParameters: (Data, Data)
+    public let encryptionParameters: EngineValueBoxEncryptionParameters
     public let appVersion: String
     public let bundleData: Data?
     public let useBetaFeatures: Bool
     public let makeTempContext: (AccountManager<TelegramAccountManagerTypes>, AppLockContext, TelegramApplicationBindings, InitialPresentationDataAndSettings, NetworkInitializationArguments) -> Signal<AccountContext, NoError>
     
-    public init(appBundleId: String, appSpecificUrlScheme: String, appBuildType: TelegramAppBuildType, appGroupPath: String, apiId: Int32, apiHash: String, languagesCategory: String, encryptionParameters: (Data, Data), appVersion: String, bundleData: Data?, useBetaFeatures: Bool, makeTempContext: @escaping (AccountManager<TelegramAccountManagerTypes>, AppLockContext, TelegramApplicationBindings, InitialPresentationDataAndSettings, NetworkInitializationArguments) -> Signal<AccountContext, NoError>) { // MARK: Swiftgram
+    public init(appBundleId: String, appSpecificUrlScheme: String, appBuildType: TelegramAppBuildType, appGroupPath: String, apiId: Int32, apiHash: String, languagesCategory: String, encryptionParameters: EngineValueBoxEncryptionParameters, appVersion: String, bundleData: Data?, useBetaFeatures: Bool, makeTempContext: @escaping (AccountManager<TelegramAccountManagerTypes>, AppLockContext, TelegramApplicationBindings, InitialPresentationDataAndSettings, NetworkInitializationArguments) -> Signal<AccountContext, NoError>) { // MARK: Swiftgram
         self.appBundleId = appBundleId
         self.appSpecificUrlScheme = appSpecificUrlScheme // MARK: Swiftgram
         self.appBuildType = appBuildType
@@ -267,7 +267,7 @@ public class ShareRootControllerImpl {
             }, forceOrientation: { _ in
             })
             
-            let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false)
+            guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false, storage: self.initializationData.encryptionParameters) else { return }
             initializeAccountManagement()
             
             do {

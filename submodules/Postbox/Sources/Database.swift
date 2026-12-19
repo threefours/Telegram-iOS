@@ -38,6 +38,7 @@ public final class Database {
     }
 
     internal var handle: OpaquePointer? = nil
+    var sessionStorageLease: SqliteValueBoxOwnerLock?
 
     private init(handle: OpaquePointer?) {
         self.handle = handle

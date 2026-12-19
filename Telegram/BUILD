@@ -589,7 +589,7 @@ official_notification_filtering_fragment = """
 <key>com.apple.developer.usernotifications.filtering</key>
 <true/>
 """
-notification_filtering_fragment = official_notification_filtering_fragment if telegram_bundle_id == "app.swiftgram.ios" else "" # MARK: Swiftgram
+notification_filtering_fragment = official_notification_filtering_fragment if telegram_bundle_id == "app.swiftgram.iOS" else "" # MARK: Swiftgram
 
 store_signin_fragment = """
 <key>com.apple.developer.applesignin</key>
@@ -603,7 +603,7 @@ official_background_gpu_fragment = """
 <key>com.apple.developer.background-tasks.continued-processing.gpu</key>
 <true/>
 """
-background_gpu_fragment = official_background_gpu_fragment if telegram_bundle_id == "app.swiftgram.ios" else "" # MARK: Swiftgram
+background_gpu_fragment = official_background_gpu_fragment if telegram_bundle_id == "app.swiftgram.iOS" else "" # MARK: Swiftgram
 
 plist_fragment(
     name = "TelegramEntitlements",
@@ -1121,7 +1121,7 @@ swift_library(
 )
 
 plist_fragment(
-    name = "ShareExtensionEntitlements",
+    name = "SharedStorageExtensionEntitlements",
     extension = "entitlements",
     template = """
 <key>com.apple.security.application-groups</key>
@@ -1133,7 +1133,7 @@ plist_fragment(
 
 ios_extension(
     name = "ShareExtension",
-    entitlements = ":ShareExtensionEntitlements.entitlements",
+    entitlements = ":SharedStorageExtensionEntitlements.entitlements",
     bundle_id = "{telegram_bundle_id}.Share".format(
         telegram_bundle_id = telegram_bundle_id,
     ),
@@ -1217,6 +1217,7 @@ swift_library(
     ],
     deps = [
         "//submodules/TelegramUI:TelegramUI",
+        "//submodules/TelegramCore:TelegramCore",
         "//submodules/PasscodeCore",
         ":NotificationContentExtensionLink",
     ],
@@ -1243,6 +1244,7 @@ swift_library(
 
 ios_extension(
     name = "NotificationContentExtension",
+    entitlements = ":SharedStorageExtensionEntitlements.entitlements",
     bundle_id = "{telegram_bundle_id}.NotificationContent".format(
         telegram_bundle_id = telegram_bundle_id,
     ),
@@ -1350,6 +1352,7 @@ genrule(
 
 ios_extension(
     name = "WidgetExtension",
+    entitlements = ":SharedStorageExtensionEntitlements.entitlements",
     bundle_id = "{telegram_bundle_id}.Widget".format(
         telegram_bundle_id = telegram_bundle_id,
     ),
@@ -1525,6 +1528,7 @@ ios_unit_test(
 
 ios_extension(
     name = "IntentsExtension",
+    entitlements = ":SharedStorageExtensionEntitlements.entitlements",
     bundle_id = "{telegram_bundle_id}.SiriIntents".format(
         telegram_bundle_id = telegram_bundle_id,
     ),
@@ -1826,6 +1830,7 @@ plist_fragment(
 
 ios_extension(
     name = "NotificationServiceExtension" + notificationServiceExtensionVersion,
+    entitlements = ":SharedStorageExtensionEntitlements.entitlements",
     bundle_id = "{telegram_bundle_id}.NotificationService".format(
         telegram_bundle_id = telegram_bundle_id,
     ),

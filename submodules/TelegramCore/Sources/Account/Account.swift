@@ -296,6 +296,7 @@ public func accountRecordIdPathName(_ id: AccountRecordId) -> String {
 
 public enum AccountResult {
     case upgrading(Float)
+    case storageUnavailable
     case unauthorized(UnauthorizedAccount)
     case authorized(Account)
 }
@@ -322,7 +323,7 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
             case let .upgrading(progress):
                 return .single(.upgrading(progress))
             case .error:
-                return .single(.upgrading(0.0))
+                return .single(encryptionParameters.sessionStorage ? .storageUnavailable : .upgrading(0.0))
             case let .postbox(postbox):
                 return accountManager.transaction { transaction -> (LocalizationSettings?, ProxySettings?, NetworkEngineInputs) in
                     var localizationSettings: LocalizationSettings?

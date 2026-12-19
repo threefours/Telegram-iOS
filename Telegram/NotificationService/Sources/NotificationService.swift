@@ -883,10 +883,13 @@ private final class NotificationServiceHandler {
 
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
 
-        self.accountManager = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false)
-
-        let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-        self.encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
+        var legacyMode: ObjCBool = false
+        guard let material = BuildConfig.extensionSessionEncryptionParameters(rootPath, appGroup: appGroupName, legacyMode: &legacyMode) else { return nil }
+        let legacy = BuildConfig.legacySessionEncryptionParameters(rootPath)
+        let parameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: .init(data: material.key)!, salt: .init(data: material.salt)!, sessionStorage: true, legacySessionKey: legacy.map { $0.key + $0.salt }, allowsUnmigratedSessionDatabase: legacyMode.boolValue || legacy != nil, usesLegacySessionStorage: legacyMode.boolValue)
+        guard let manager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: true, isReadOnly: false, useCaches: false, removeDatabaseOnError: false, storage: parameters) else { return nil }
+        self.accountManager = manager
+        self.encryptionParameters = parameters
         
         let semaphore = DispatchSemaphore(value: 0)
         var loggingSettings = LoggingSettings.defaultSettings

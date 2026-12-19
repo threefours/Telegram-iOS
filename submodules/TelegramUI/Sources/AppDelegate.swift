@@ -358,6 +358,28 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     private let regularDeviceToken = Promise<Data?>(nil)
     
     private var recaptchaClientsBySiteKey: [String: Promise<RecaptchaClient>] = [:]
+    private var retrySessionStorage: (() -> Void)?
+    private weak var sessionStorageAlert: UIAlertController?
+
+    func presentSessionStorageError(retry: @escaping () -> Void) {
+        self.retrySessionStorage = retry
+        self.presentPendingSessionStorageError()
+    }
+
+    private func presentPendingSessionStorageError() {
+        guard self.retrySessionStorage != nil, self.sessionStorageAlert == nil else { return }
+        guard self.window?.windowScene != nil else { return }
+        let alert = UIAlertController(title: "Account storage unavailable", message: "Unlock your iPhone and make sure there is enough free space, then try again. Your accounts have not been reset.", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Retry", style: .default, handler: { [weak self] _ in
+            guard let self else { return }
+            let retry = self.retrySessionStorage
+            self.retrySessionStorage = nil
+            self.sessionStorageAlert = nil
+            retry?()
+        }))
+        self.sessionStorageAlert = alert
+        self.mainWindow?.presentNative(alert)
+    }
         
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         precondition(!testIsLaunched)
@@ -759,8 +781,37 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         }
         NSLog("[SG.Launch] App-group upgrades complete; initializing encryption and temporary storage") // MARK: Swiftgram
         
-        let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
+        self.openSessionStorage(application: application, launchOptions: launchOptions, launchStartTime: launchStartTime, rootPath: rootPath, appGroupUrl: appGroupUrl, appGroupName: appGroupName, baseAppBundleId: baseAppBundleId, isUITest: isUITest, buildConfig: buildConfig, networkArguments: networkArguments)
+        return true
+    }
+
+    private func openSessionStorage(application: UIApplication, launchOptions: [UIApplication.LaunchOptionsKey: Any]?, launchStartTime: CFAbsoluteTime, rootPath: String, appGroupUrl: URL, appGroupName: String, baseAppBundleId: String, isUITest: Bool, buildConfig: BuildConfig, networkArguments: NetworkInitializationArguments) {
+        guard let appWindow = self.window, let clearNotificationsManager = self.clearNotificationsManager else { return }
+        let retry = { [weak self] in
+            self?.openSessionStorage(application: application, launchOptions: launchOptions, launchStartTime: launchStartTime, rootPath: rootPath, appGroupUrl: appGroupUrl, appGroupName: appGroupName, baseAppBundleId: baseAppBundleId, isUITest: isUITest, buildConfig: buildConfig, networkArguments: networkArguments)
+        }
+        guard let material = BuildConfig.sharedSessionEncryptionParameters(appGroup: appGroupName, createIfMissing: true, missing: nil) else {
+            self.presentSessionStorageError { _ = retry() }
+            return
+        }
+        let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: true, key: .init(data: material.key)!, salt: .init(data: material.salt)!, sessionStorage: true)
+        let legacy = BuildConfig.legacySessionEncryptionParameters(rootPath).map {
+            ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: .init(data: $0.key)!, salt: .init(data: $0.salt)!)
+        }
+        do {
+            try SessionStorage.migrate(rootPath: rootPath, parameters: encryptionParameters, legacy: legacy)
+        } catch {
+            self.presentSessionStorageError { _ = retry() }
+            return
+        }
+        telegramUIDeclareEncodables()
+        initializeAccountManagement()
+        guard let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: false, isReadOnly: false, useCaches: true, removeDatabaseOnError: true, resetLocalSecrets: {
+            try resetWalletLocalSecrets()
+        }, storage: encryptionParameters) else {
+            self.presentSessionStorageError { _ = retry() }
+            return
+        }
         
         TempBox.initializeShared(basePath: rootPath, processType: "app", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
         
@@ -793,14 +844,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         NSLog("[SG.Launch] Storage write test: \(writeAbilityTestSuccess); free bytes: \(sgFreeBytes?.int64Value ?? -1)")
         //
         if !writeAbilityTestSuccess {
-            let alertController = UIAlertController(title: nil, message: "The device does not have sufficient free space.", preferredStyle: .alert)
-            alertController.addAction(UIAlertAction(title: "OK", style: .default, handler: { _ in
-                preconditionFailure()
-            }))
-            self.window?.makeKeyAndVisible() // MARK: Swiftgram
-            self.mainWindow?.presentNative(alertController)
-            
-            return true
+            self.presentSessionStorageError { _ = retry() }
+            return
         }
         
         let legacyLogs: [String] = [
@@ -936,7 +981,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             }
         }, getTopWindow: {
             for window in application.allWindowSceneWindows.reversed() {
-                if window === self.window || window === statusBarHost.keyboardWindow {
+                if window === self.window || window === self.statusBarHost?.keyboardWindow {
                     return window
                 }
             }
@@ -1122,14 +1167,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             }
         })
         
-        NSLog("[SG.Launch] Scheduling account-manager initialization") // MARK: Swiftgram
-        let accountManager: AccountManager<TelegramAccountManagerTypes> = setupAccountManager(basePath: rootPath + "/accounts-metadata", isTemporary: false, isReadOnly: false, useCaches: true, removeDatabaseOnError: true, resetLocalSecrets: {
-            try resetWalletLocalSecrets()
-        })
         self.accountManager = accountManager
-
-        telegramUIDeclareEncodables()
-        initializeAccountManagement()
 
         if isUITest,
            let deleteIdx = CommandLine.arguments.firstIndex(of: "--delete-test-account"),
@@ -1163,7 +1201,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                 }
             })
 
-            return true
+            return
         }
 
         let pushRegistry = PKPushRegistry(queue: .main)
@@ -1183,7 +1221,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
 
         var systemUserInterfaceStyle: WindowUserInterfaceStyle = .light
         if #available(iOS 13.0, *) {
-            if let traitCollection = window.rootViewController?.traitCollection {
+            if let traitCollection = appWindow.rootViewController?.traitCollection {
                 systemUserInterfaceStyle = WindowUserInterfaceStyle(style: traitCollection.userInterfaceStyle)
             }
         }
@@ -1868,7 +1906,6 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             }
         })
                 
-        return true
     }
     
     func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
@@ -2249,6 +2286,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     }
 
     func handleDidBecomeActive() {
+        self.presentPendingSessionStorageError()
         self.isInForegroundValue = true
         self.isInForegroundPromise.set(true)
         self.isActiveValue = true

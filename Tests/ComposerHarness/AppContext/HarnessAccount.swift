@@ -63,7 +63,7 @@ public final class HarnessAccount {
             isReadOnly: false,
             useCaches: false,
             removeDatabaseOnError: true
-        )
+        )!
         // The account manager owns a value box of its own, and was originally held only by the
         // `open()` closure below — so it died the moment the signal completed. Same rule.
         HarnessProcessRetainer.retain(accountManager)
@@ -177,4 +177,3 @@ private let harnessAuxiliaryMethods = AccountAuxiliaryMethods(
         return .single(nil)
     }
 )
-

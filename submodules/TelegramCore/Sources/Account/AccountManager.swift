@@ -327,6 +327,8 @@ public func currentAccount(allocateIfNotExists: Bool, networkArguments: NetworkI
                     switch accountResult {
                         case .upgrading:
                             return .complete()
+                        case .storageUnavailable:
+                            return .single(accountResult)
                         case let .unauthorized(account):
                             postbox = account.postbox
                             initialKind = .unauthorized
@@ -500,7 +502,7 @@ private func cleanupAccount(networkArguments: NetworkInitializationArguments, ac
     return accountWithId(accountManager: accountManager, networkArguments: networkArguments, id: id, encryptionParameters: encryptionParameters, supplementary: true, isSupportUser: isSupportUser, rootPath: rootPath, beginWithTestingEnvironment: beginWithTestingEnvironment, backupData: nil, auxiliaryMethods: auxiliaryMethods)
     |> mapToSignal { account -> Signal<Void, NoError> in
         switch account {
-            case .upgrading:
+            case .upgrading, .storageUnavailable:
                 return .complete()
             case .unauthorized:
                 return .complete()

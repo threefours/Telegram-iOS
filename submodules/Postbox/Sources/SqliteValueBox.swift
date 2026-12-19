@@ -362,7 +362,7 @@ public final class SqliteValueBox: ValueBox {
         self.isTemporary = isTemporary
         self.isReadOnly = isReadOnly
         self.useCaches = useCaches
-        self.removeDatabaseOnError = removeDatabaseOnError && !isReadOnly && !isTemporary
+        self.removeDatabaseOnError = removeDatabaseOnError && !isReadOnly && !isTemporary && encryptionParameters?.sessionStorage != true
         self.inMemory = inMemory
         self.encryptionParameters = encryptionParameters
         self.databasePath = basePath + "/db_sqlite"
@@ -422,7 +422,14 @@ public final class SqliteValueBox: ValueBox {
         }
         #endif
         
+        let protected = encryptionParameters.flatMap { $0.sessionStorage ? $0 : nil }
         var database: Database
+        if let protected {
+            guard let opened = Self.openSessionDatabase(path: path, readOnly: isReadOnly, parameters: protected) else {
+                return nil
+            }
+            database = opened
+        } else {
         switch Database.open(self.inMemory ? ":memory:" : path, readOnly: isReadOnly) {
         case let .success(result):
             database = result
@@ -585,22 +592,24 @@ public final class SqliteValueBox: ValueBox {
             }
         }
 
+        }
         postboxLog("Did set up encryption")
 
-        if !self.useCaches {
-            resultCode = database.execute("PRAGMA cache_size=32")
-            assert(resultCode)
+        func executeOnOpen(_ sql: String) -> Bool {
+            let result = database.execute(sql)
+            if protected == nil {
+                checkTransactionResult(result, database: database, operation: sql)
+            }
+            return result
         }
-        resultCode = database.execute("PRAGMA mmap_size=0")
-        assert(resultCode)
-        resultCode = database.execute("PRAGMA synchronous=NORMAL")
-        assert(resultCode)
-        resultCode = database.execute("PRAGMA temp_store=MEMORY")
-        assert(resultCode)
-        resultCode = database.execute("PRAGMA journal_mode=WAL")
-        assert(resultCode)
-        resultCode = database.execute("PRAGMA cipher_memory_security = OFF")
-        assert(resultCode)
+        guard (self.useCaches || executeOnOpen("PRAGMA cache_size=32")),
+              executeOnOpen("PRAGMA mmap_size=0"),
+              executeOnOpen("PRAGMA synchronous=NORMAL"),
+              executeOnOpen("PRAGMA temp_store=MEMORY"),
+              executeOnOpen("PRAGMA journal_mode=WAL"),
+              executeOnOpen("PRAGMA cipher_memory_security = OFF") else {
+            return nil
+        }
         
         self.pageSize = Int(self.runPragma(database, "page_size"))
 
@@ -629,20 +638,20 @@ public final class SqliteValueBox: ValueBox {
 
         postboxLog("Did set up checkpoint_fullfsync")
         
-        self.beginInternal(database: database)
+        guard executeOnOpen(self.isReadOnly ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE") else {
+            return nil
+        }
 
         postboxLog("Did begin transaction")
         
         let result = self.getUserVersion(database)
         
-        if result < 3 {
-            resultCode = database.execute("CREATE TABLE __meta_fulltext_tables (name INTEGER)")
-            assert(resultCode)
+        if result < 3 && !executeOnOpen("CREATE TABLE __meta_fulltext_tables (name INTEGER)") {
+            return nil
         }
         
-        if result < 4 {
-            resultCode = database.execute("PRAGMA user_version=4")
-            assert(resultCode)
+        if result < 4 && !executeOnOpen("PRAGMA user_version=4") {
+            return nil
         }
         
         for table in self.listTables(database) {
@@ -654,7 +663,9 @@ public final class SqliteValueBox: ValueBox {
 
         postboxLog("Did load tables")
         
-        self.commitInternal(database: database)
+        guard executeOnOpen("COMMIT") else {
+            return nil
+        }
 
         postboxLog("Did commit final")
 
@@ -683,28 +694,16 @@ public final class SqliteValueBox: ValueBox {
         let resultCode = self.database.execute("COMMIT")
         checkTransactionResult(resultCode, database: self.database, operation: "COMMIT")
     }
+
+    public func rollback() {
+        precondition(self.queue.isCurrent())
+        _ = self.database.execute("ROLLBACK")
+    }
     
     public func checkpoint() {
         precondition(self.queue.isCurrent())
         let resultCode = self.database.execute("PRAGMA wal_checkpoint(PASSIVE)")
         assert(resultCode)
-    }
-    
-    private func beginInternal(database: Database) {
-        precondition(self.queue.isCurrent())
-        if self.isReadOnly {
-            let resultCode = database.execute("BEGIN DEFERRED")
-            checkTransactionResult(resultCode, database: database, operation: "BEGIN DEFERRED")
-        } else {
-            let resultCode = database.execute("BEGIN IMMEDIATE")
-            checkTransactionResult(resultCode, database: database, operation: "BEGIN IMMEDIATE")
-        }
-    }
-
-    private func commitInternal(database: Database) {
-        precondition(self.queue.isCurrent())
-        let resultCode = database.execute("COMMIT")
-        checkTransactionResult(resultCode, database: database, operation: "COMMIT")
     }
     
     private enum EncryptionProbeResult {
